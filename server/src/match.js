@@ -1,6 +1,8 @@
 // Ciclo de vida de uma partida: ações pendentes, timers, bot e reconexão.
 const engine = require('./engine');
 const bot = require('./bot');
+const metrics = require('./metrics');
+const rootLogger = require('./logger');
 
 const TURN_MS = 30 * 1000; // sem ação em 30s -> ação aleatória legal
 const RECONNECT_MS = 30 * 1000; // desconectou e não voltou em 30s -> W.O.
@@ -9,10 +11,14 @@ let nextMatchId = 1;
 
 class Match {
     // players: [{ token, name, socket|null, isBot, team: specs[] }]
-    constructor(players, io, onEnd) {
+    constructor(players, io, onEnd, options = {}) {
         this.id = `m${nextMatchId++}`;
         this.io = io;
         this.onEnd = onEnd;
+        // Todo log desta partida sai carimbado com o matchId: é o que permite
+        // reconstruir a história de uma partida inteira no Logs Insights.
+        this.log = (options.logger || rootLogger).child({ matchId: this.id });
+        this.startedAt = Date.now();
         this.players = players.map((p) => ({
             ...p,
             connected: !p.isBot,
@@ -61,6 +67,15 @@ class Match {
     submitAction(playerIdx, action) {
         if (!this.mustAct(playerIdx) || this.pending[playerIdx]) return;
         if (!engine.isLegal(this.state, playerIdx, action)) {
+            // Em debug, sai junto o que ERA legal: sem isso, investigar uma
+            // recusa exige reproduzir o estado inteiro da partida na mão.
+            this.log.debug('ação recusada', {
+                playerIdx,
+                action,
+                phase: this.state.phase,
+                mustSwitch: this.state.mustSwitch,
+                legais: engine.legalActions(this.state, playerIdx),
+            });
             this.emitTo(playerIdx, 'error-msg', 'Ação inválida.');
             return;
         }
@@ -69,12 +84,18 @@ class Match {
     }
 
     // Timeout do turno: quem não agiu recebe uma ação legal aleatória.
+    // Roda dentro de um setTimeout: exceção aqui seria uncaughtException.
     forceResolve() {
-        for (const i of [0, 1]) {
-            if (this.mustAct(i) && !this.pending[i]) {
-                const legal = engine.legalActions(this.state, i);
-                this.pending[i] = legal[Math.floor(this.rng() * legal.length)];
+        try {
+            for (const i of [0, 1]) {
+                if (this.mustAct(i) && !this.pending[i]) {
+                    const legal = engine.legalActions(this.state, i);
+                    this.pending[i] = legal[Math.floor(this.rng() * legal.length)];
+                }
             }
+        } catch (err) {
+            this.abort(err);
+            return;
         }
         this.resolve();
     }
@@ -86,7 +107,20 @@ class Match {
 
     resolve() {
         clearTimeout(this.turnTimer);
-        const { state, events } = engine.resolveTurn(this.state, this.pending, this.rng);
+        let turn;
+        // O deep clone do estado por turno é o gargalo esperado de CPU; medir
+        // aqui é o que torna essa suspeita verificável em produção.
+        const startedAt = Date.now();
+        try {
+            turn = engine.resolveTurn(this.state, this.pending, this.rng);
+        } catch (err) {
+            // Erro do engine encerra SÓ esta partida; o processo segue de pé.
+            this.abort(err);
+            return;
+        }
+        metrics.observe('TurnResolveMs', Date.now() - startedAt);
+        metrics.counter('TurnsResolved');
+        const { state, events } = turn;
         this.state = state;
 
         if (state.phase === 'over') {
@@ -172,8 +206,10 @@ class Match {
         if (socket) socket.emit(event, payload);
     }
 
-    handleDisconnect(playerIdx) {
+    handleDisconnect(playerIdx, socket = null) {
         const player = this.players[playerIdx];
+        // socket antigo caindo depois de um resume: ignora, quem vale é o novo
+        if (socket && player.socket !== socket) return;
         player.connected = false;
         player.socket = null;
         if (this.state.phase === 'over') return;
@@ -218,9 +254,28 @@ class Match {
         this.emitTo(1 - playerIdx, 'opponent-connection', { connected: true });
     }
 
+    // Encerra a partida em erro: os dois voltam ao lobby e o servidor continua.
+    abort(err) {
+        metrics.counter('MatchAborted');
+        this.log.error('partida encerrada por erro', { turn: this.state.turn, err });
+        this.state.phase = 'over';
+        this.state.winner = null;
+        this.turnEndsAt = null;
+        for (const i of [0, 1]) {
+            this.emitTo(i, 'no-match', { reason: 'A partida foi encerrada por um erro no servidor.' });
+        }
+        this.finish();
+    }
+
     finish() {
         clearTimeout(this.turnTimer);
         for (const p of this.players) clearTimeout(p.reconnectTimer);
+        metrics.counter('MatchesFinished');
+        metrics.observe('MatchDurationMs', Date.now() - this.startedAt);
+        this.log.info('partida encerrada', {
+            turns: this.state.turn,
+            winner: this.state.winner,
+        });
         this.onEnd(this);
     }
 }

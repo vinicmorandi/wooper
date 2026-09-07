@@ -5,12 +5,33 @@
   "private": true,
   "main": "index.js",
   "engines": {
-    "node": ">=16"
+    "node": ">=20"
   },
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "test": "jest"
+    "test": "jest",
+    "test:ci": "jest --coverage --ci",
+    "loadtest": "k6 run test/load/battle.js"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "collectCoverageFrom": [
+      "src/**/*.js"
+    ],
+    "coverageReporters": [
+      "text-summary",
+      "json-summary",
+      "lcov"
+    ],
+    "coverageThreshold": {
+      "global": {
+        "statements": 90,
+        "branches": 85,
+        "functions": 95,
+        "lines": 92
+      }
+    }
   },
   "dependencies": {
     "compression": "^1.7.4",

@@ -161,11 +161,13 @@ export function playCry(pokedexId) {
 
 function postMusicCommand(func, args = []) {
     if (!musicFrame?.contentWindow) return;
+    // origem explícita: '*' entregaria o comando a qualquer coisa carregada
+    // no iframe se o src mudasse
     musicFrame.contentWindow.postMessage(JSON.stringify({
         event: 'command',
         func,
         args,
-    }), '*');
+    }), 'https://www.youtube.com');
 }
 
 function syncMusicMute() {

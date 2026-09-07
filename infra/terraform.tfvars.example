@@ -1,0 +1,17 @@
+# Copie para terraform.tfvars e ajuste. terraform.tfvars fica fora do git.
+
+github_repository = "vinicmorandi/wooper"
+aws_region        = "us-east-1"
+
+# Origens do front aceitas pelo CORS. Aceita lista separada por virgula.
+client_origin = "https://wooper-demo.vercel.app"
+
+# Recebe os alarmes do CloudWatch. Deixe vazio para nao criar a assinatura.
+alarm_email = ""
+
+# FARGATE_SPOT corta ~70% do custo da task. O servidor trata SIGTERM, entao
+# uma interrupcao do Spot vira aviso de 'server-restarting' e nao queda seca.
+use_fargate_spot = true
+
+# Enquanto o estado das partidas viver em memoria, isto tem que ser 1.
+desired_count = 1

@@ -8,7 +8,7 @@
     --paper: #f0e8d0;
     --card: #fffdf2;
     --ink: #33355c;
-    --ink-soft: #6b6d8f;
+    --ink-soft: #63658a; /* 4.56:1 sobre --paper: WCAG AA para texto pequeno */
     --red: #d84c4c;
     --green: #58a858;
     --yellow: #f0c040;
@@ -115,6 +115,13 @@ img {
 
 .input:focus {
     box-shadow: 3px 3px 0 rgba(51, 53, 92, 0.35);
+}
+
+/* Navegação por teclado: a borda dos botões é da mesma cor do texto, então
+   sem isso o foco some. */
+:focus-visible {
+    outline: 3px solid var(--red);
+    outline-offset: 2px;
 }
 
 .btn,
@@ -1324,4 +1331,41 @@ img {
 
     .join-row { flex-direction: column; }
     .code-input { width: 100%; }
+}
+
+/* ---- Estado da conexão ---- */
+
+.conn-banner {
+    background: var(--yellow);
+    border-bottom: 3px solid var(--ink);
+    color: var(--ink);
+    font-family: 'Press Start 2P', monospace;
+    font-size: 9px;
+    left: 0;
+    letter-spacing: 0.5px;
+    padding: 8px 12px;
+    position: fixed;
+    right: 0;
+    text-align: center;
+    top: 0;
+    z-index: 100;
+}
+
+.conn-banner.offline {
+    background: var(--red);
+    color: var(--card);
+}
+
+/* Todo golpe super efetivo sacode a tela; quem pediu menos movimento
+   no sistema não deveria levar isso na cara. */
+@media (prefers-reduced-motion: reduce) {
+
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
 }

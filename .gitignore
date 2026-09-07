@@ -17,3 +17,13 @@ coverage/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# terraform
+# .terraform.lock.hcl NAO entra aqui de proposito: ele trava a versao dos
+# providers, igual ao package-lock.json, e precisa ser versionado.
+infra/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log

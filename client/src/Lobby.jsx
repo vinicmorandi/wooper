@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { fetchPokedex, prettyName, spriteIcon } from './pokedex';
 
-export default function Lobby({ onPlay, onEditTeam, team, error }) {
+export default function Lobby({ onPlay, onEditTeam, team, error, online = true }) {
     const [name, setName] = useState(localStorage.getItem('wooper-name') || '');
     const [code, setCode] = useState('');
     const [dex, setDex] = useState(null);
@@ -53,14 +53,15 @@ export default function Lobby({ onPlay, onEditTeam, team, error }) {
                     <span className="team-strip-edit">Montar time ▸</span>
                 </button>
 
+                {/* Sem servidor os botões não fazem nada: melhor mostrar isso. */}
                 <nav className="menu-list">
-                    <button className="menu-item" onClick={() => start('play-bot')}>
+                    <button className="menu-item" disabled={!online} onClick={() => start('play-bot')}>
                         Jogar contra o Bot
                     </button>
-                    <button className="menu-item" onClick={() => start('queue')}>
+                    <button className="menu-item" disabled={!online} onClick={() => start('queue')}>
                         Partida rápida
                     </button>
-                    <button className="menu-item" onClick={() => start('create-room')}>
+                    <button className="menu-item" disabled={!online} onClick={() => start('create-room')}>
                         Criar sala
                     </button>
                     <div className="join-row">
@@ -71,7 +72,7 @@ export default function Lobby({ onPlay, onEditTeam, team, error }) {
                             value={code}
                             onChange={(e) => setCode(e.target.value.toUpperCase())}
                         />
-                        <button className="menu-item" disabled={code.length !== 4}
+                        <button className="menu-item" disabled={!online || code.length !== 4}
                             onClick={() => start('join-room', { code })}>
                             Entrar na sala
                         </button>

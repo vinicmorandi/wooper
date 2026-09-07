@@ -7,3 +7,8 @@ coverage
 .gitignore
 Dockerfile
 fly.toml
+
+# a suite roda no CI antes do build; nao precisa ir pra imagem
+test
+DEPLOY_ECS.md
+

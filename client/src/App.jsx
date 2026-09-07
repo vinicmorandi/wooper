@@ -22,27 +22,44 @@ export default function App() {
     const [view, setView] = useState(null);
     const [log, setLog] = useState([]);
     const [packets, setPackets] = useState([]); // fila de turnos para o Battle animar
-    const [waitInfo, setWaitInfo] = useState(null); // { mode, code? }
+    const [waitInfo, setWaitInfo] = useState(null); // { mode, code?, botAt? }
     const [error, setError] = useState('');
     const [actionSent, setActionSent] = useState(false);
     const [enemyOffline, setEnemyOffline] = useState(false);
     const [team, setTeam] = useState(loadTeam);
+    // 'connecting' | 'online' | 'offline' - o servidor pode estar dormindo
+    const [connState, setConnState] = useState(socket.connected ? 'online' : 'connecting');
+    const [nowTick, setNowTick] = useState(Date.now());
     const tokenRef = useRef(getToken());
     const viewRef = useRef(null);
     const seqRef = useRef(0);
+    const screenRef = useRef('lobby');
+    const queuedRef = useRef(false);
+
+    useEffect(() => { screenRef.current = screen; }, [screen]);
 
     useEffect(() => {
         socket.connect();
 
         socket.on('connect', () => {
+            setConnState('online');
             // Se caímos no meio de uma partida, o servidor nos coloca de volta.
             socket.emit('resume', { token: tokenRef.current });
         });
 
+        socket.on('disconnect', () => setConnState('offline'));
+        socket.on('connect_error', () => setConnState('offline'));
+        // O servidor avisa antes de sair no deploy: não espera o ping estourar.
+        socket.on('server-restarting', () => setConnState('offline'));
+
         socket.on('match-start', (v) => {
             viewRef.current = v;
             setView(v);
-            setLog(['A batalha começou! Escolha um golpe.']);
+            const fellBackToBot = queuedRef.current && v.enemy && v.enemy.isBot;
+            queuedRef.current = false;
+            setLog([fellBackToBot
+                ? 'Ninguém apareceu na fila - você enfrenta o Wooper Bot!'
+                : 'A batalha começou! Escolha um golpe.']);
             setPackets([]);
             setActionSent(false);
             setEnemyOffline(false);
@@ -67,7 +84,10 @@ export default function App() {
         });
 
         socket.on('waiting', (info) => {
-            setWaitInfo(info);
+            queuedRef.current = info && info.mode === 'queue';
+            setWaitInfo(info && info.botFallbackMs
+                ? { ...info, botAt: Date.now() + info.botFallbackMs }
+                : info);
             setScreen('waiting');
         });
 
@@ -79,7 +99,21 @@ export default function App() {
             ]);
         });
 
-        socket.on('no-match', () => { /* sem partida pra retomar: segue no lobby */ });
+        // Sem partida pra retomar. No lobby é o caso normal; numa batalha ou
+        // na fila significa que a partida morreu (servidor reiniciou/errou).
+        socket.on('no-match', (info) => {
+            if (screenRef.current !== 'battle' && screenRef.current !== 'waiting') return;
+            stopMusic();
+            queuedRef.current = false;
+            setScreen('lobby');
+            setView(null);
+            setLog([]);
+            setPackets([]);
+            setWaitInfo(null);
+            setActionSent(false);
+            setError((info && info.reason) || 'A partida foi encerrada porque o servidor reiniciou.');
+        });
+
         socket.on('error-msg', (msg) => setError(msg));
 
         return () => {
@@ -87,6 +121,14 @@ export default function App() {
             stopMusic();
         };
     }, []);
+
+    // Contagem regressiva do fallback para o bot na fila.
+    useEffect(() => {
+        if (screen !== 'waiting' || !waitInfo || !waitInfo.botAt) return undefined;
+        setNowTick(Date.now());
+        const id = setInterval(() => setNowTick(Date.now()), 500);
+        return () => clearInterval(id);
+    }, [screen, waitInfo]);
 
     const appendLog = useCallback((lines) => {
         setLog((old) => [...old, ...lines]);
@@ -121,6 +163,7 @@ export default function App() {
 
     const backToLobby = () => {
         stopMusic();
+        queuedRef.current = false;
         setScreen('lobby');
         setView(null);
         setLog([]);
@@ -139,8 +182,17 @@ export default function App() {
         backToLobby();
     };
 
+    const banner = connState === 'online' ? null : (
+        <div className={`conn-banner ${connState}`} role="status">
+            {connState === 'connecting'
+                ? 'Conectando ao servidor...'
+                : 'Servidor indisponível - tentando reconectar...'}
+        </div>
+    );
+
+    let content;
     if (screen === 'battle' && view) {
-        return (
+        content = (
             <Battle
                 key={view.matchId}
                 view={view}
@@ -156,14 +208,13 @@ export default function App() {
                 onPacketDone={dropPacket}
             />
         );
-    }
-
-    if (screen === 'team') {
-        return <TeamBuilder team={team} onSave={saveTeam} onBack={() => setScreen('lobby')} />;
-    }
-
-    if (screen === 'waiting') {
-        return (
+    } else if (screen === 'team') {
+        content = <TeamBuilder team={team} onSave={saveTeam} onBack={() => setScreen('lobby')} />;
+    } else if (screen === 'waiting') {
+        const botIn = waitInfo && waitInfo.botAt
+            ? Math.max(0, Math.ceil((waitInfo.botAt - nowTick) / 1000))
+            : null;
+        content = (
             <div className="screen">
                 <div className="frame menu waiting-panel">
                     <img className="mascot" alt="Wooper"
@@ -177,22 +228,34 @@ export default function App() {
                     ) : (
                         <h2>Procurando adversário<span className="dots" /></h2>
                     )}
-                    <p className="hint">A partida começa assim que alguém entrar.</p>
+                    <p className="hint">
+                        {botIn === null
+                            ? 'A partida começa assim que alguém entrar.'
+                            : `Se ninguém entrar, em ${botIn}s você joga contra o Wooper Bot.`}
+                    </p>
                     <button className="btn" onClick={cancelWait}>Cancelar</button>
                 </div>
             </div>
+        );
+    } else {
+        content = (
+            <>
+                <div className="corner-mute"><MuteButton /></div>
+                <Lobby
+                    onPlay={play}
+                    onEditTeam={() => { sfx.click(); setScreen('team'); }}
+                    team={team}
+                    error={error}
+                    online={connState === 'online'}
+                />
+            </>
         );
     }
 
     return (
         <>
-            <div className="corner-mute"><MuteButton /></div>
-            <Lobby
-                onPlay={play}
-                onEditTeam={() => { sfx.click(); setScreen('team'); }}
-                team={team}
-                error={error}
-            />
+            {banner}
+            {content}
         </>
     );
 }

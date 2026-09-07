@@ -1,0 +1,7 @@
+# Normaliza fim de linha: LF no repositorio, nativo no working tree.
+* text=auto eol=lf
+
+*.png binary
+*.gif binary
+*.jpg binary
+*.ico binary

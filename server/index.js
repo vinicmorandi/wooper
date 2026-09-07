@@ -1,12 +1,14 @@
-// Servidor do Wooper: Express (pokédex + health) + Socket.IO (todo o jogo).
+// Servidor do Wooper: Express (pokédex + saúde + métricas) + Socket.IO (o jogo).
 // Sem banco na v1 - partidas vivem em memória, ninguém cria conta.
 const express = require('express');
 const { createServer } = require('http');
 const cors = require('cors');
 const compression = require('compression');
 const { Server } = require('socket.io');
-const { Match } = require('./src/match');
+const { createLobby } = require('./src/lobby');
 const pokedex = require('./src/pokedex');
+const metrics = require('./src/metrics');
+const log = require('./src/logger');
 
 const PORT = process.env.PORT || 3001;
 const DEFAULT_CLIENT_ORIGINS = ['https://wooper-demo.vercel.app', 'https://wooper.vercel.app'];
@@ -27,10 +29,54 @@ const corsOrigin = allowedClientOrigins.includes('*')
         callback(new Error(`Origin ${origin} not allowed by CORS`));
     };
 
+// Vira true no SIGTERM. Enquanto for true o /healthz responde 503, para o ALB
+// tirar esta task de rotação ANTES do processo sair - senão o balanceador
+// continua mandando conexão nova para quem já está fechando.
+let shuttingDown = false;
+
 const app = express();
+
+// Atrás de CloudFront + ALB: sem isso o req.ip é o do balanceador.
+app.set('trust proxy', true);
+app.disable('x-powered-by');
+
 app.use(cors({ origin: corsOrigin }));
 app.use(compression());
+
 app.get('/', (req, res) => res.json({ ok: true, service: 'wooper-server' }));
+
+// Healthcheck de verdade: além de "o processo respondeu", confirma que o
+// dataset carregou. Um container de pé com a pokédex vazia não serve para nada.
+app.get('/healthz', (req, res) => {
+    if (shuttingDown) {
+        res.status(503).json({ status: 'shutting-down' });
+        return;
+    }
+    const pokemonCount = pokedex.raw.pokemon.length;
+    if (pokemonCount === 0) {
+        res.status(503).json({ status: 'unhealthy', reason: 'pokedex vazia' });
+        return;
+    }
+    res.json({
+        status: 'ok',
+        uptimeSeconds: Math.round(process.uptime()),
+        pokemonCount,
+        ...lobby.stats(),
+    });
+});
+
+// Exposição Prometheus do mesmo registro que alimenta o EMF do CloudWatch.
+// Se METRICS_TOKEN estiver definido, exige o bearer; sem ele o endpoint fica
+// aberto (é um jogo, não há dado sensível aqui, e facilita a demo).
+app.get('/metrics', (req, res) => {
+    const expected = process.env.METRICS_TOKEN;
+    if (expected && req.get('authorization') !== `Bearer ${expected}`) {
+        res.status(401).end();
+        return;
+    }
+    res.set('Content-Type', 'text/plain; version=0.0.4');
+    res.send(metrics.renderPrometheus());
+});
 
 // Dataset completo para o team builder (o cliente monta, o servidor valida).
 app.get('/pokedex', (req, res) => {
@@ -41,145 +87,47 @@ app.get('/pokedex', (req, res) => {
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
     cors: { origin: corsOrigin, methods: ['GET', 'POST'] },
+    // um time cabe em ~1KB; acima disso é lixo ou tentativa de estourar memória
+    maxHttpBufferSize: 32 * 1024,
 });
 
-// ---- Estado em memória ----
-let queue = null; // { token, name, socket, team } aguardando matchmaking
-const rooms = new Map(); // código -> { token, name, socket, team }
-const matchByToken = new Map(); // token do jogador -> Match ativa
+const lobby = createLobby(io, { logger: log });
+io.on('connection', (socket) => lobby.handleConnection(socket));
 
-function sanitizeName(name) {
-    const clean = String(name || '').trim().slice(0, 20);
-    return clean || 'Treinador';
+metrics.start();
+
+// Última rede de segurança. O conserto de verdade é o safeOn (src/guards.js):
+// aqui só logamos, porque derrubar o processo derruba TODAS as partidas vivas.
+process.on('uncaughtException', (err) => log.error('uncaughtException', { err }));
+process.on('unhandledRejection', (err) => log.error('unhandledRejection', { err }));
+
+// O ECS manda SIGTERM antes de trocar a task: avisa quem está jogando e sai
+// sozinho, senão o deploy vira SIGKILL e os WebSockets caem no braço.
+function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info('desligando', { signal, ...lobby.stats() });
+
+    metrics.flush(); // último lote de métricas antes de perder o processo
+    metrics.stop();
+    lobby.close();
+
+    io.emit('server-restarting');
+    io.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
 }
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
-// Sem time -> time padrão; time inválido -> null (o handler avisa e aborta).
-function resolveTeam(input, socket) {
-    if (input == null) return pokedex.defaultTeam();
-    const result = pokedex.validateTeam(input);
-    if (!result.ok) {
-        socket.emit('error-msg', `Time recusado: ${result.error}`);
-        return null;
-    }
-    return result.specs;
-}
-
-function roomCode() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    let code = '';
-    do {
-        code = Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-    } while (rooms.has(code));
-    return code;
-}
-
-function startMatch(p0, p1) {
-    const match = new Match([p0, p1], io, (ended) => {
-        for (const p of ended.players) matchByToken.delete(p.token);
-    });
-    for (const p of [p0, p1]) {
-        if (!p.isBot) matchByToken.set(p.token, match);
-    }
-    match.start();
-}
-
-function leaveWaitingSpots(socket) {
-    if (queue && queue.socket.id === socket.id) queue = null;
-    for (const [code, waiting] of rooms) {
-        if (waiting.socket.id === socket.id) rooms.delete(code);
-    }
-}
-
-io.on('connection', (socket) => {
-    let myToken = null;
-
-    const inMatch = () => (myToken && matchByToken.get(myToken)) || null;
-
-    // Retomar partida depois de cair (o token identifica o jogador)
-    socket.on('resume', ({ token }) => {
-        myToken = token;
-        const match = matchByToken.get(token);
-        if (match) {
-            match.handleReconnect(match.playerIndex(token), socket);
-        } else {
-            socket.emit('no-match');
-        }
-    });
-
-    socket.on('play-bot', ({ token, name, team }) => {
-        if (inMatch()) return;
-        const specs = resolveTeam(team, socket);
-        if (!specs) return;
-        myToken = token;
-        leaveWaitingSpots(socket);
-        startMatch(
-            { token, name: sanitizeName(name), socket, team: specs },
-            { token: `bot-${token}`, name: 'Wooper Bot', socket: null, isBot: true, team: pokedex.randomTeam() }
-        );
-    });
-
-    socket.on('queue', ({ token, name, team }) => {
-        if (inMatch()) return;
-        const specs = resolveTeam(team, socket);
-        if (!specs) return;
-        myToken = token;
-        leaveWaitingSpots(socket);
-        if (queue && queue.token !== token) {
-            const opponent = queue;
-            queue = null;
-            startMatch(opponent, { token, name: sanitizeName(name), socket, team: specs });
-        } else {
-            queue = { token, name: sanitizeName(name), socket, team: specs };
-            socket.emit('waiting', { mode: 'queue' });
-        }
-    });
-
-    socket.on('create-room', ({ token, name, team }, ack) => {
-        if (inMatch()) return;
-        const specs = resolveTeam(team, socket);
-        if (!specs) return;
-        myToken = token;
-        leaveWaitingSpots(socket);
-        const code = roomCode();
-        rooms.set(code, { token, name: sanitizeName(name), socket, team: specs });
-        if (typeof ack === 'function') ack({ code });
-        socket.emit('waiting', { mode: 'room', code });
-    });
-
-    socket.on('join-room', ({ token, name, team, code }) => {
-        if (inMatch()) return;
-        const specs = resolveTeam(team, socket);
-        if (!specs) return;
-        myToken = token;
-        leaveWaitingSpots(socket);
-        const waiting = rooms.get(String(code || '').toUpperCase());
-        if (!waiting || waiting.token === token) {
-            socket.emit('error-msg', 'Sala não encontrada.');
-            return;
-        }
-        rooms.delete(String(code).toUpperCase());
-        startMatch(waiting, { token, name: sanitizeName(name), socket, team: specs });
-    });
-
-    socket.on('action', ({ action }) => {
-        const match = inMatch();
-        if (match) match.submitAction(match.playerIndex(myToken), action);
-    });
-
-    socket.on('forfeit', () => {
-        const match = inMatch();
-        if (match) match.forfeit(match.playerIndex(myToken));
-    });
-
-    socket.on('cancel-wait', () => leaveWaitingSpots(socket));
-
-    socket.on('disconnect', () => {
-        leaveWaitingSpots(socket);
-        const match = inMatch();
-        if (match) match.handleDisconnect(match.playerIndex(myToken));
-    });
+// Falha ao abrir a porta é fatal e precisa ser tratada ANTES do
+// uncaughtException, senão o handler global engole o erro e o processo fica
+// vivo sem escutar - um container "de pé" que não atende ninguém, que só o
+// healthcheck descobre, minutos depois.
+httpServer.on('error', (err) => {
+    log.error('não consegui abrir a porta', { port: Number(PORT), err });
+    process.exit(1);
 });
 
 httpServer.listen(PORT, () => {
-    console.log(`Wooper server ouvindo na porta ${PORT}`);
+    log.info('servidor ouvindo', { port: Number(PORT), env: process.env.NODE_ENV || 'development' });
 });
