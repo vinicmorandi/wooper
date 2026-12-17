@@ -71,6 +71,10 @@ jobs:
         working-directory: client
         run: npm ci
 
+      - name: Testes do modo offline
+        working-directory: client
+        run: npm test
+
       - name: Build de producao
         working-directory: client
         run: npm run build

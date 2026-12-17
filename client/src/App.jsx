@@ -35,6 +35,10 @@ export default function App() {
     const seqRef = useRef(0);
     const screenRef = useRef('lobby');
     const queuedRef = useRef(false);
+    // Partida contra o bot rodando no navegador (servidor desligado).
+    const localMatchRef = useRef(null);
+    // Handlers dos eventos de partida: o socket e a partida local usam os mesmos.
+    const handlersRef = useRef({});
 
     useEffect(() => { screenRef.current = screen; }, [screen]);
 
@@ -43,6 +47,8 @@ export default function App() {
 
         socket.on('connect', () => {
             setConnState('online');
+            // Partida local em andamento: o servidor não sabe dela, não há o que retomar.
+            if (localMatchRef.current) return;
             // Se caímos no meio de uma partida, o servidor nos coloca de volta.
             socket.emit('resume', { token: tokenRef.current });
         });
@@ -52,36 +58,49 @@ export default function App() {
         // O servidor avisa antes de sair no deploy: não espera o ping estourar.
         socket.on('server-restarting', () => setConnState('offline'));
 
-        socket.on('match-start', (v) => {
+        const onMatchStart = (v) => {
             viewRef.current = v;
             setView(v);
             const fellBackToBot = queuedRef.current && v.enemy && v.enemy.isBot;
             queuedRef.current = false;
-            setLog([fellBackToBot
-                ? 'Ninguém apareceu na fila - você enfrenta o Wooper Bot!'
-                : 'A batalha começou! Escolha um golpe.']);
+            let firstLine = 'A batalha começou! Escolha um golpe.';
+            if (v.offline) firstLine = 'Servidor desligado: esta partida contra o Wooper Bot roda no seu navegador.';
+            else if (fellBackToBot) firstLine = 'Ninguém apareceu na fila - você enfrenta o Wooper Bot!';
+            setLog([firstLine]);
             setPackets([]);
             setActionSent(false);
             setEnemyOffline(false);
             setError('');
             setScreen('battle');
             startBattleMusic();
-        });
+        };
 
-        socket.on('state', (v) => {
+        const onState = (v) => {
             viewRef.current = v;
             setView(v);
             setActionSent(false);
-        });
+        };
 
-        socket.on('turn-result', ({ events, view: v }) => {
+        const onTurnResult = ({ events, view: v }) => {
             const prevView = viewRef.current;
             viewRef.current = v;
             setView(v);
             setActionSent(false);
             // guarda a view junto: cada animação usa o estado do próprio turno
             setPackets((old) => [...old, { seq: ++seqRef.current, events, view: v, prevView }]);
-        });
+        };
+
+        const onErrorMsg = (msg) => setError(msg);
+
+        handlersRef.current = {
+            'match-start': onMatchStart,
+            state: onState,
+            'turn-result': onTurnResult,
+            'error-msg': onErrorMsg,
+        };
+        socket.on('match-start', onMatchStart);
+        socket.on('state', onState);
+        socket.on('turn-result', onTurnResult);
 
         socket.on('waiting', (info) => {
             queuedRef.current = info && info.mode === 'queue';
@@ -102,6 +121,7 @@ export default function App() {
         // Sem partida pra retomar. No lobby é o caso normal; numa batalha ou
         // na fila significa que a partida morreu (servidor reiniciou/errou).
         socket.on('no-match', (info) => {
+            if (localMatchRef.current) return;
             if (screenRef.current !== 'battle' && screenRef.current !== 'waiting') return;
             stopMusic();
             queuedRef.current = false;
@@ -114,7 +134,7 @@ export default function App() {
             setError((info && info.reason) || 'A partida foi encerrada porque o servidor reiniciou.');
         });
 
-        socket.on('error-msg', (msg) => setError(msg));
+        socket.on('error-msg', onErrorMsg);
 
         return () => {
             socket.removeAllListeners();
@@ -143,15 +163,39 @@ export default function App() {
         setPackets((old) => old.filter((packet) => packet.seq > seq));
     }, []);
 
+    // Sem servidor, o bot roda aqui mesmo. O módulo offline (motor + pokédex)
+    // só é baixado nesse caso.
+    const playLocalBot = async (payload) => {
+        try {
+            const { startLocalBotMatch } = await import('./offline/index.js');
+            localMatchRef.current = await startLocalBotMatch({
+                name: payload.name,
+                team,
+                emit: (event, data) => handlersRef.current[event]?.(data),
+            });
+        } catch {
+            localMatchRef.current = null;
+            setError('Não deu para iniciar a partida offline.');
+        }
+    };
+
     const play = (mode, payload = {}) => {
         setError('');
         sfx.click(); // também "destrava" o AudioContext dentro do gesto do usuário
+        if (mode === 'play-bot' && connState === 'offline') {
+            playLocalBot(payload);
+            return;
+        }
         socket.emit(mode, { token: tokenRef.current, team, ...payload });
     };
 
     const sendAction = (action) => {
         if (actionSent) return;
         setActionSent(true);
+        if (localMatchRef.current) {
+            localMatchRef.current.submitAction(action);
+            return;
+        }
         socket.emit('action', { action });
     };
 
@@ -162,6 +206,7 @@ export default function App() {
     };
 
     const backToLobby = () => {
+        localMatchRef.current = null;
         stopMusic();
         queuedRef.current = false;
         setScreen('lobby');
@@ -173,7 +218,8 @@ export default function App() {
     };
 
     const exitBattle = () => {
-        socket.emit('forfeit');
+        if (localMatchRef.current) localMatchRef.current.forfeit();
+        else socket.emit('forfeit');
         backToLobby();
     };
 
@@ -186,7 +232,7 @@ export default function App() {
         <div className={`conn-banner ${connState}`} role="status">
             {connState === 'connecting'
                 ? 'Conectando ao servidor...'
-                : 'Servidor indisponível - tentando reconectar...'}
+                : 'Servidor desligado - dá para jogar contra o bot aqui no navegador.'}
         </div>
     );
 
@@ -246,7 +292,7 @@ export default function App() {
                     onEditTeam={() => { sfx.click(); setScreen('team'); }}
                     team={team}
                     error={error}
-                    online={connState === 'online'}
+                    connState={connState}
                 />
             </>
         );
