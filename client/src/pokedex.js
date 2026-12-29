@@ -16,6 +16,13 @@ export function fetchPokedex() {
                 cache = data;
                 return data;
             })
+            // Servidor desligado: cai na cópia embutida, que é a mesma pokédex.
+            // Assim o montador de time e o bot offline funcionam sem servidor.
+            .catch(() => import('./offline/dex.js').then((m) => m.loadBundledPokedex()))
+            .then((data) => {
+                cache = data;
+                return data;
+            })
             .catch((err) => {
                 inflight = null;
                 throw err;

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { fetchPokedex, prettyName, spriteIcon } from './pokedex';
 
-export default function Lobby({ onPlay, onEditTeam, team, error, online = true }) {
+export default function Lobby({ onPlay, onEditTeam, team, error, connState = 'online' }) {
+    const online = connState === 'online';
     const [name, setName] = useState(localStorage.getItem('wooper-name') || '');
     const [code, setCode] = useState('');
     const [dex, setDex] = useState(null);
@@ -53,10 +54,10 @@ export default function Lobby({ onPlay, onEditTeam, team, error, online = true }
                     <span className="team-strip-edit">Montar time ▸</span>
                 </button>
 
-                {/* Sem servidor os botões não fazem nada: melhor mostrar isso. */}
+                {/* Sem servidor só o bot funciona (ele roda no navegador); o resto precisa de outro jogador. */}
                 <nav className="menu-list">
-                    <button className="menu-item" disabled={!online} onClick={() => start('play-bot')}>
-                        Jogar contra o Bot
+                    <button className="menu-item" disabled={connState === 'connecting'} onClick={() => start('play-bot')}>
+                        {connState === 'offline' ? 'Jogar contra o Bot (offline)' : 'Jogar contra o Bot'}
                     </button>
                     <button className="menu-item" disabled={!online} onClick={() => start('queue')}>
                         Partida rápida
@@ -78,6 +79,10 @@ export default function Lobby({ onPlay, onEditTeam, team, error, online = true }
                         </button>
                     </div>
                 </nav>
+
+                {connState === 'offline' && (
+                    <p className="hint">O servidor de partidas online está desligado agora. O bot roda direto no seu navegador.</p>
+                )}
 
                 {error && <p className="error">{error}</p>}
 

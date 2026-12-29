@@ -7,7 +7,9 @@ Pokémon, pick 4 moves for each, then fight another player (or a bot if nobody
 is online) until someone runs out of Pokémon.
 
 Frontend: https://wooper-demo.vercel.app — the battle server behind it is
-Terraform-managed and brought up on demand (see [Cost](#cost) for why).
+Terraform-managed and brought up on demand (see [Cost](#cost) for why). When
+it's down, the frontend says so and the bot match runs entirely in your
+browser, so the demo is always playable (see [Offline bot](#offline-bot)).
 
 Heads-up for non-Brazilian readers: the game UI and the code comments are in
 Brazilian Portuguese. This README is the English entry point.
@@ -75,6 +77,20 @@ quietly rot.
 
 Sound effects are synthesized with the Web Audio API, cries come from PokéAPI,
 and battle music plays through a hidden YouTube embed (there's a mute button).
+
+### Offline bot
+
+The server only runs when I bring it up for a demo, and a portfolio link that
+opens on "server unavailable" is a dead link. So when the socket can't connect,
+"Jogar contra o Bot" plays the match locally: `client/src/offline/` holds ESM
+copies of the engine and the bot plus the same frozen Pokédex, loaded as a
+separate chunk only in that case. Online play, rooms and the queue still need
+the server, which stays the authority there.
+
+Two copies of a rules engine drift, so `client/test/offline.test.js` plays 40
+seeded matches through both the server's engine and the browser's and asserts
+the exact same events and final state, and checks that the local match speaks
+the same socket protocol the UI expects. It runs in CI before the client build.
 
 ## Trade-offs I actually made
 
@@ -158,6 +174,7 @@ npm run install:all   # installs server/ and client/
 npm run server        # server on http://localhost:3001
 npm run client        # frontend on http://localhost:3000 (separate terminal)
 npm test              # the server suite
+npm --prefix client test   # offline engine parity + local match
 ```
 
 Open two tabs on `localhost:3000` to play against yourself (player tokens are
@@ -167,7 +184,8 @@ per-tab), or just hit "Jogar contra o Bot".
 
 - **Client:** Vercel, root `client/`, build `npm run build`, output `dist/`, with
   `VITE_SERVER_URL` pointing at the server URL that `terraform output server_url`
-  prints.
+  prints. The offline bot imports `server/data/pokedex.json`, so the Vercel
+  project needs "Include files outside the root directory" turned on.
 - **Server:** AWS ECS Fargate, described in [`infra/`](infra/README.md) and
   deployed by [the workflow](.github/workflows/deploy-ecs.yml). Day-two
   operations — rollback, log queries, env vars — are in
